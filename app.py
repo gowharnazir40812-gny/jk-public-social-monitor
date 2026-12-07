@@ -1,136 +1,138 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import requests
-import pandas as pd
-import xml.etree.ElementTree as ET
-from urllib.parse import quote
-from datetime import datetime, timedelta, timezone
 import re
+from urllib.parse import quote, urlparse, parse_qs
+from datetime import datetime
 
-st.set_page_config(page_title="J&K Public Social Monitor", page_icon="🔎", layout="wide")
-st.title("🔎 J&K Public Social Media & News Monitor")
-st.caption("Publicly indexed sources only • Analyst review required • Prototype")
+st.set_page_config(page_title="J&K Social Post Monitor", page_icon="📡", layout="wide")
+st.title("📡 J&K Social Media Post Monitor")
+st.caption("Facebook • X • Instagram | Public content only | Free prototype")
 
-DEFAULT_TERMS = "Jammu and Kashmir, Kashmir, Srinagar, Jammu, Pulwama, Anantnag, Baramulla, Rajouri, Poonch"
-
-with st.sidebar:
-    st.header("Search controls")
-    terms = st.text_area("Keywords (comma-separated)", DEFAULT_TERMS, height=110)
-    days = st.selectbox("Look-back period", [1, 3, 7, 14], index=2)
-    category = st.selectbox("Topic filter", ["All topics", "Politics", "Security", "Public order", "Media", "Religion", "Other"])
-    max_items = st.slider("Maximum results", 10, 100, 40, 10)
-    refresh = st.button("🔄 Search / Refresh", type="primary", use_container_width=True)
-
-st.info(
-    "Coverage is limited to publicly indexed news items. This is not a complete feed of X, "
-    "Facebook, Instagram or YouTube. Do not treat criticism, political affiliation, religious "
-    "identity or peaceful dissent as a security indicator."
+st.warning(
+    "Important limitation: this free prototype does not automatically discover every new post "
+    "from Facebook, X or Instagram. It displays public posts that you add by URL, using platform "
+    "embeds where available. Automatic account/keyword discovery requires authorised platform "
+    "APIs and permissions; X API access may incur charges."
 )
 
-def clean_html(value):
-    return re.sub(r"<[^>]+>", " ", value or "").replace("&amp;", "&").strip()
+if "posts" not in st.session_state:
+    st.session_state.posts = []
 
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_google_news(query, days_back, limit):
-    url = (
-        "https://news.google.com/rss/search?q="
-        + quote(query + f" when:{days_back}d")
-        + "&hl=en-IN&gl=IN&ceid=IN:en"
-    )
-    response = requests.get(url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
-    response.raise_for_status()
-    root = ET.fromstring(response.content)
-    items = []
-    for item in root.findall(".//item")[:limit]:
-        items.append({
-            "Published": item.findtext("pubDate", default=""),
-            "Source": "Google News RSS",
-            "Title": clean_html(item.findtext("title", default="")),
-            "Summary": clean_html(item.findtext("description", default="")),
-            "URL": item.findtext("link", default=""),
-            "Platform": "Public news index",
-        })
-    return items
+def platform_for(url):
+    host = urlparse(url).netloc.lower()
+    if "facebook.com" in host or "fb.watch" in host:
+        return "Facebook"
+    if "instagram.com" in host:
+        return "Instagram"
+    if host.endswith("x.com") or "twitter.com" in host:
+        return "X"
+    return None
 
-def classify_sentiment(text):
-    t = (text or "").lower()
-    positive = ["welcomed", "appreciated", "congratulated", "support", "development", "peaceful", "successful"]
-    negative = ["condemned", "criticised", "criticized", "protest", "violence", "attack", "allegation", "opposed"]
-    p = sum(word in t for word in positive)
-    n = sum(word in t for word in negative)
-    if p > n:
-        return "Provisional positive"
-    if n > p:
-        return "Provisional negative"
-    return "Neutral / unclear"
+def valid_public_url(url):
+    try:
+        p = urlparse(url.strip())
+        return p.scheme in ("http", "https") and platform_for(url) is not None
+    except Exception:
+        return False
 
-def classify_topic(text):
-    t = (text or "").lower()
-    if any(x in t for x in ["election", "assembly", "political party", "minister", "mla", "parliament", "government"]):
-        return "Politics"
-    if any(x in t for x in ["terror", "militant", "security", "army", "police", "attack", "encounter"]):
-        return "Security"
-    if any(x in t for x in ["protest", "strike", "shutdown", "law and order", "public order"]):
-        return "Public order"
-    if any(x in t for x in ["journalist", "media", "newspaper", "reporter"]):
-        return "Media"
-    if any(x in t for x in ["mosque", "cleric", "religious", "waqf", "imam"]):
-        return "Religion"
-    return "Other"
-
-if refresh or "results" not in st.session_state:
-    selected_terms = [term.strip() for term in terms.split(",") if term.strip()]
-    if not selected_terms:
-        st.warning("Enter at least one keyword.")
-        st.session_state["results"] = pd.DataFrame()
-    else:
-        # One combined RSS request instead of many per-keyword requests.
-        combined_query = " OR ".join(f'"{term}"' for term in selected_terms[:10])
+def render_post(url, platform):
+    if platform == "Instagram":
+        clean = url.split("?")[0].rstrip("/")
+        if not clean.endswith("/"):
+            clean += "/"
+        components.iframe(clean + "embed/", height=620, scrolling=True)
+    elif platform == "Facebook":
+        embed = "https://www.facebook.com/plugins/post.php?href=" + quote(url, safe="")
+        components.iframe(embed, height=620, scrolling=True)
+    elif platform == "X":
+        # Official public X syndication endpoint; only renders when the post is publicly embeddable.
         try:
-            with st.spinner("Searching publicly indexed news…"):
-                rows = fetch_google_news(combined_query, days, max_items)
-            df = pd.DataFrame(rows)
-            if not df.empty:
-                df = df.drop_duplicates(subset=["URL"]).head(max_items)
-                df["Topic"] = df["Title"].fillna("").apply(classify_topic)
-                df["Provisional sentiment"] = df["Title"].fillna("").apply(classify_sentiment)
-                df["Security relevance (analyst review)"] = "Not assessed"
-                df["Verification status"] = "Unverified – check original source"
-            st.session_state["results"] = df
-            st.session_state["last_search"] = datetime.now().strftime("%d-%m-%Y %H:%M:%S")
-        except requests.RequestException as exc:
-            st.error(f"Google News RSS could not be reached: {exc}")
-            st.session_state["results"] = pd.DataFrame()
+            response = requests.get(
+                "https://publish.twitter.com/oembed",
+                params={"url": url, "theme": "dark", "dnt": "true"},
+                timeout=15,
+                headers={"User-Agent": "Mozilla/5.0"}
+            )
+            response.raise_for_status()
+            html = response.json().get("html", "")
+            if html:
+                components.html(
+                    html + '<script async src="https://platform.twitter.com/widgets.js" charset="utf-8"></script>',
+                    height=650, scrolling=True
+                )
+            else:
+                st.info("X did not return an embeddable preview. Use the original post link.")
+        except Exception:
+            st.info("X preview is unavailable. The original post link remains available below.")
 
-df = st.session_state.get("results", pd.DataFrame())
+with st.sidebar:
+    st.header("Add a public post")
+    post_url = st.text_input("Paste Facebook, X or Instagram post URL", placeholder="https://...")
+    note = st.text_input("Analyst note (optional)")
+    if st.button("Add post to feed", type="primary", use_container_width=True):
+        if not valid_public_url(post_url):
+            st.error("Enter a valid public Facebook, X or Instagram post URL.")
+        elif any(p["url"] == post_url.strip() for p in st.session_state.posts):
+            st.info("This post is already in your feed.")
+        else:
+            st.session_state.posts.insert(0, {
+                "url": post_url.strip(),
+                "platform": platform_for(post_url),
+                "note": note.strip(),
+                "added": datetime.now().strftime("%d-%m-%Y %H:%M:%S")
+            })
+            st.success("Post added to this session's feed.")
+    st.divider()
+    st.subheader("Search / watchlist")
+    st.text_area("Keywords and hashtags", placeholder="Enter terms to track, one per line")
+    st.text_area("Public profile URLs", placeholder="Paste public profile URLs, one per line")
+    st.caption("These fields are watchlist notes only in this free prototype; they do not trigger platform-wide searches.")
 
-if not df.empty:
-    if category != "All topics":
-        df = df[df["Topic"] == category]
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Items displayed", len(df))
-    c2.metric("Sources", df["Source"].nunique())
-    c3.metric("Topics", df["Topic"].nunique())
-    st.caption("Last successful search: " + st.session_state.get("last_search", "Not available"))
-    st.dataframe(
-        df[["Published", "Source", "Platform", "Title", "Topic", "Provisional sentiment",
-            "Security relevance (analyst review)", "Verification status", "URL"]],
-        use_container_width=True, hide_index=True
-    )
-    st.download_button(
-        "⬇️ Export CSV", df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="jk_public_monitor_results.csv", mime="text/csv"
-    )
+st.subheader("Live feed")
+st.caption("Newest manually added post URLs appear first. Embeds may be blocked by the platform, account privacy settings, age/location restrictions or browser settings.")
+
+if not st.session_state.posts:
+    st.info("Your feed is empty. Add a public post URL from the sidebar to display its actual platform post.")
 else:
-    st.warning("No results available yet. Tap Search / Refresh or try broader keywords.")
+    f1, f2 = st.columns([1, 2])
+    with f1:
+        platform_filter = st.selectbox("Platform", ["All", "Facebook", "X", "Instagram"])
+    with f2:
+        st.caption(f"{len(st.session_state.posts)} post(s) added in this session")
+    visible = [p for p in st.session_state.posts if platform_filter == "All" or p["platform"] == platform_filter]
+    for idx, post in enumerate(visible):
+        with st.container(border=True):
+            top1, top2 = st.columns([3, 1])
+            with top1:
+                st.markdown(f"**{post['platform']}** · Added {post['added']}")
+            with top2:
+                if st.button("Remove", key=f"remove_{idx}_{post['url']}"):
+                    st.session_state.posts = [p for p in st.session_state.posts if p["url"] != post["url"]]
+                    st.rerun()
+            render_post(post["url"], post["platform"])
+            st.markdown(f"[Open original post]({post['url']})")
+            if post["note"]:
+                st.caption("Analyst note: " + post["note"])
 
-st.subheader("Analyst review")
-st.write("- Open and verify the original source and publication time.")
-st.write("- Separate direct quotations, reported claims and independently verified facts.")
-st.write("- Record national-security/public-order relevance only where specific evidence supports it.")
-st.write("- Do not infer intent or risk from political criticism, religion, identity or peaceful dissent.")
+st.divider()
+st.subheader("What this prototype can and cannot do")
+c1, c2 = st.columns(2)
+with c1:
+    st.markdown("**Available now**")
+    st.write("- Add public post URLs manually")
+    st.write("- Display actual post embeds where platforms permit")
+    st.write("- Filter the feed by platform")
+    st.write("- Add analyst notes")
+with c2:
+    st.markdown("**Not available without authorised API access**")
+    st.write("- Automatically discover all posts by profiles")
+    st.write("- Platform-wide keyword/hashtag searches")
+    st.write("- Guaranteed continuous polling of new posts")
+    st.write("- Guaranteed access to every image, video or comment")
 
 st.caption(
-    "GDELT requests are temporarily disabled in this version to avoid repeated rate-limit errors. "
-    "This prototype searches Google News RSS only; coverage is incomplete and may be delayed. "
-    "Sentiment is a crude keyword indicator, not a reliable analytical conclusion."
+    "Use only publicly accessible content and authorised platform features. Do not enter passwords, "
+    "session cookies, access tokens or confidential departmental information. Political criticism, "
+    "religious identity, affiliation or peaceful dissent must not be treated as a security indicator."
 )
